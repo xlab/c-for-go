@@ -2,6 +2,11 @@ package translator
 
 import (
 	"fmt"
+	"go/ast"
+	"go/constant"
+	"go/parser"
+	gotoken "go/token"
+	"math"
 	"strings"
 
 	"modernc.org/cc/v4"
@@ -121,6 +126,7 @@ func (t *Translator) enumSpec(base *CTypeSpec, typ cc.Type) *CEnumSpec {
 	}
 	if enumType, ok := typ.(*cc.EnumType); ok {
 		list := enumType.Enumerators()
+		enumEnv := make(map[string]constant.Value, len(list))
 		for _, en := range list {
 			name := blessName(en.Token.SrcStr())
 			m := &CDecl{
@@ -129,7 +135,14 @@ func (t *Translator) enumSpec(base *CTypeSpec, typ cc.Type) *CEnumSpec {
 			}
 			switch {
 			case t.constRules[ConstEnum] == ConstCGOAlias:
-				m.Expression = fmt.Sprintf("C.%s", name)
+				if u, ok := en.Value().(cc.UInt64Value); ok && u > math.MaxInt64 {
+					// Go's cgo decodes DWARF enum values as signed int64, turning
+					// values > math.MaxInt64 into negative untyped constants that
+					// overflow uint64. Fall back to the evaluated unsigned value.
+					m.Value = en.Value()
+				} else {
+					m.Expression = fmt.Sprintf("C.%s", name)
+				}
 			case t.constRules[ConstEnum] == ConstExpand:
 				enTokens := cc.NodeTokens(en.ConstantExpression)
 				srcParts := make([]string, 0, len(enTokens))
@@ -175,7 +188,7 @@ func (t *Translator) enumSpec(base *CTypeSpec, typ cc.Type) *CEnumSpec {
 							}
 							if runes := []rune(src); len(runes) > 0 && isNumeric(runes) {
 								// TODO(xlab): better const handling
-								src = readNumeric(runes)
+								src = readUntypedNumeric(runes)
 							}
 							exprParts = append(exprParts, src)
 						}
@@ -191,13 +204,21 @@ func (t *Translator) enumSpec(base *CTypeSpec, typ cc.Type) *CEnumSpec {
 				}
 
 				if len(exprParts) > 0 {
-					m.Expression = strings.Join(exprParts, " ")
+					expr := strings.Join(exprParts, " ")
+					if enumExprCompatible(expr, en.Value(), enumEnv) {
+						m.Expression = expr
+					} else {
+						m.Value = en.Value()
+					}
 				} else {
 					m.Value = en.Value()
 				}
 				m.Src = strings.Join(srcParts, " ")
 			default:
 				m.Value = en.Value()
+			}
+			if cVal := ccValueToConstant(en.Value()); cVal != nil {
+				enumEnv[string(t.TransformName(TargetConst, name, true))] = cVal
 			}
 			m.Spec = spec.PromoteType(en.Value())
 			spec.Members = append(spec.Members, m)
@@ -207,6 +228,120 @@ func (t *Translator) enumSpec(base *CTypeSpec, typ cc.Type) *CEnumSpec {
 	}
 
 	return spec
+}
+
+func ccValueToConstant(v cc.Value) constant.Value {
+	switch val := v.(type) {
+	case cc.Int64Value:
+		return constant.MakeInt64(int64(val))
+	case cc.UInt64Value:
+		return constant.MakeUint64(uint64(val))
+	default:
+		return nil
+	}
+}
+
+// enumExprCompatible verifies that a Go-expanded enum expression is valid Go
+// syntax and, when evaluable, produces the same integer value as C.
+// If Go would evaluate the expression differently (e.g. C unsigned wrap in ~0U
+// or signed 32-bit overflow in 1<<31) or fail to parse (e.g. C-style casts),
+// it returns false so the caller falls back to the C-evaluated value.
+func enumExprCompatible(expr string, cVal cc.Value, env map[string]constant.Value) bool {
+	target := ccValueToConstant(cVal)
+	if target == nil {
+		return true
+	}
+	node, err := parser.ParseExpr(expr)
+	if err != nil {
+		return false
+	}
+	goVal, ok := evalGoConstAST(node, env)
+	if !ok {
+		return true
+	}
+	if goVal.Kind() != constant.Int {
+		return false
+	}
+	return constant.Compare(goVal, gotoken.EQL, target)
+}
+
+func evalGoConstAST(expr ast.Expr, env map[string]constant.Value) (constant.Value, bool) {
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind != gotoken.INT && e.Kind != gotoken.CHAR {
+			return nil, false
+		}
+		v := constant.MakeFromLiteral(e.Value, e.Kind, 0)
+		if v.Kind() == constant.Unknown {
+			return nil, false
+		}
+		return v, true
+	case *ast.Ident:
+		if v, ok := env[e.Name]; ok {
+			return v, true
+		}
+		return nil, false
+	case *ast.ParenExpr:
+		return evalGoConstAST(e.X, env)
+	case *ast.UnaryExpr:
+		x, ok := evalGoConstAST(e.X, env)
+		if !ok || x.Kind() != constant.Int {
+			return nil, false
+		}
+		switch e.Op {
+		case gotoken.ADD, gotoken.SUB, gotoken.XOR:
+			v := constant.UnaryOp(e.Op, x, 0)
+			if v.Kind() == constant.Unknown {
+				return nil, false
+			}
+			return v, true
+		default:
+			return nil, false
+		}
+	case *ast.BinaryExpr:
+		x, ok := evalGoConstAST(e.X, env)
+		if !ok || x.Kind() != constant.Int {
+			return nil, false
+		}
+		y, ok := evalGoConstAST(e.Y, env)
+		if !ok || y.Kind() != constant.Int {
+			return nil, false
+		}
+		switch e.Op {
+		case gotoken.SHL, gotoken.SHR:
+			s, ok := constant.Uint64Val(y)
+			if !ok || s > 512 {
+				return nil, false
+			}
+			v := constant.Shift(x, e.Op, uint(s))
+			if v.Kind() == constant.Unknown {
+				return nil, false
+			}
+			return v, true
+		case gotoken.QUO:
+			if constant.Sign(y) == 0 {
+				return nil, false
+			}
+			return constant.BinaryOp(x, gotoken.QUO_ASSIGN, y), true
+		case gotoken.REM:
+			if constant.Sign(y) == 0 {
+				return nil, false
+			}
+			return constant.BinaryOp(x, gotoken.REM, y), true
+		case gotoken.ADD, gotoken.SUB, gotoken.MUL, gotoken.AND, gotoken.OR, gotoken.XOR, gotoken.AND_NOT:
+			v := constant.BinaryOp(x, e.Op, y)
+			if v.Kind() == constant.Unknown {
+				return nil, false
+			}
+			return v, true
+		case gotoken.EQL, gotoken.NEQ, gotoken.LSS, gotoken.LEQ, gotoken.GTR, gotoken.GEQ:
+			return constant.MakeBool(constant.Compare(x, e.Op, y)), true
+		default:
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
 }
 
 const maxDeepLevel = 3

@@ -263,36 +263,19 @@ func isNumeric(v []rune) bool {
 	return false
 }
 
-// readNumeric reads numeric part of the value, ex: -1000.f being read as -1000.
-func readNumeric(v []rune) string {
-	long := false
-	unsigned := false
+func parseNumeric(v []rune) (digits string, unsigned, long bool) {
 	result := make([]rune, 0, len(v))
-
-	wrap := func() string {
-		switch {
-		case unsigned && long:
-			return "uint64(" + string(result) + ")"
-		case unsigned:
-			return "uint32(" + string(result) + ")"
-		case long:
-			return "int64(" + string(result) + ")"
-		default:
-			return string(result)
-		}
-	}
-
 	var isHex bool
 	for _, r := range v {
 		switch r {
 		case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
 			result = append(result, r)
-		case 'x':
+		case 'x', 'X':
 			isHex = true
 			result = append(result, r)
-		case '-', '+', '.', 'e', 'b':
+		case '-', '+', '.', 'e', 'b', 'B':
 			result = append(result, r)
-		case 'A', 'B', 'C', 'D', 'E', 'F', 'a', 'c', 'd', 'f':
+		case 'A', 'C', 'D', 'E', 'F', 'a', 'c', 'd', 'f':
 			if isHex {
 				result = append(result, r)
 			}
@@ -304,8 +287,30 @@ func readNumeric(v []rune) string {
 			unsigned = true
 			continue
 		default:
-			return wrap()
+			return string(result), unsigned, long
 		}
 	}
-	return wrap()
+	return string(result), unsigned, long
+}
+
+// readNumeric reads numeric part of the value, ex: -1000.f being read as -1000.
+func readNumeric(v []rune) string {
+	digits, unsigned, long := parseNumeric(v)
+	switch {
+	case unsigned && long:
+		return "uint64(" + digits + ")"
+	case unsigned:
+		return "uint32(" + digits + ")"
+	case long:
+		return "int64(" + digits + ")"
+	default:
+		return digits
+	}
+}
+
+// readUntypedNumeric reads numeric part of the value without Go type wrappers,
+// keeping expanded enum constants untyped so they are assignable to defined enum types.
+func readUntypedNumeric(v []rune) string {
+	digits, _, _ := parseNumeric(v)
+	return digits
 }
