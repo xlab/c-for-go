@@ -3,7 +3,10 @@ package translator
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"strings"
+
+	"modernc.org/cc/v4"
 )
 
 type CEnumSpec struct {
@@ -14,11 +17,72 @@ type CEnumSpec struct {
 	Pointers uint8
 	InnerArr ArraySpec
 	OuterArr ArraySpec
+
+	min int64
+	max uint64
 }
 
 func (c *CEnumSpec) PromoteType(v Value) *CTypeSpec {
-	// ANSI C requires int values for enum. Therefore, force enum type to be int.
-	c.Type = CTypeSpec{Base: "int"}
+	var (
+		int32Spec  = CTypeSpec{Base: "int"}
+		uint32Spec = CTypeSpec{Base: "int", Unsigned: true}
+		int64Spec  = CTypeSpec{Base: "long", Long: true}
+		uint64Spec = CTypeSpec{Base: "long", Long: true, Unsigned: true}
+	)
+
+	var signed int64
+	var unsigned uint64
+	var isSigned bool
+
+	switch val := v.(type) {
+	case cc.Int64Value:
+		signed, isSigned = int64(val), true
+	case cc.UInt64Value:
+		unsigned = uint64(val)
+	case int:
+		signed, isSigned = int64(val), true
+	case int8:
+		signed, isSigned = int64(val), true
+	case int16:
+		signed, isSigned = int64(val), true
+	case int32:
+		signed, isSigned = int64(val), true
+	case int64:
+		signed, isSigned = val, true
+	case uint:
+		unsigned = uint64(val)
+	case uint8:
+		unsigned = uint64(val)
+	case uint16:
+		unsigned = uint64(val)
+	case uint32:
+		unsigned = uint64(val)
+	case uint64:
+		unsigned = val
+	}
+
+	if isSigned {
+		if signed < c.min {
+			c.min = signed
+		}
+		if signed > 0 && uint64(signed) > c.max {
+			c.max = uint64(signed)
+		}
+	} else if unsigned > c.max {
+		c.max = unsigned
+	}
+
+	switch {
+	case c.min >= math.MinInt32 && c.max <= math.MaxInt32:
+		c.Type = int32Spec
+	case c.min >= 0 && c.max <= math.MaxUint32:
+		c.Type = uint32Spec
+	case c.max <= math.MaxInt64:
+		c.Type = int64Spec
+	default:
+		c.Type = uint64Spec
+	}
+
 	return &c.Type
 }
 
