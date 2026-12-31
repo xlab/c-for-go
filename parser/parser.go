@@ -89,6 +89,9 @@ func ParseWith(cfg *Config) (*cc.AST, error) {
 	ccConfig.Predefined += predefined
 	ccConfig.IncludePaths = append(ccConfig.IncludePaths, cfg.IncludePaths...)
 	ccConfig.SysIncludePaths = append(ccConfig.SysIncludePaths, cfg.SysIncludePaths...)
+	// Also search user IncludePaths for angle-bracket includes (#include <...>),
+	// matching GCC/Clang -I behavior.
+	ccConfig.SysIncludePaths = append(ccConfig.SysIncludePaths, cfg.IncludePaths...)
 	var sources []cc.Source
 	sources = append(sources, cc.Source{Name: "<predefined>", Value: ccConfig.Predefined})
 	sources = append(sources, cc.Source{Name: "<builtin>", Value: cc.Builtin})
